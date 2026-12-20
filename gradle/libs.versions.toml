@@ -5,10 +5,13 @@ smali = "a68ae1212f"
 gson = "2.15.0"
 animalsniffer = "2.0.1"
 gummy-bears = "0.16.0"
+# The last Android API stub jar on Maven Central (API 16). Compile-only for the extension.
+android-stubs = "4.1.1.4"
 
 [libraries]
 gson = { module = "com.google.code.gson:gson", version.ref = "gson" }
 android-api-signature = { module = "com.toasttab.android:gummy-bears-api-26", version.ref = "gummy-bears" }
+android-stubs = { module = "com.google.android:android", version.ref = "android-stubs" }
 # Gradle plugins adds the dependency during build, this declaration is here only for dependabot to provide updates.
 #noinspection UnusedVersionCatalogEntry
 morphe-patcher = { module = "io.github.morpheapp:morphe-patcher", version.ref = "morphe-patcher" }

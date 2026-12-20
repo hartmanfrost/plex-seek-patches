@@ -170,10 +170,106 @@ ids and registers left open. The patch reads the bytecode version and expects an
 copies for it; it fails with a message on another bytecode version, a changed function, or a
 bundle that is already patched.
 
+## Patch: Audio codec priority
+
+When the server has to convert the audio of a film (DTS, TrueHD, FLAC 7.1, ...), it chooses the
+codec itself from the list the app sends; the order of that list does not count. Plex 2026.24.1
+sends lists such as `aac,pcm,mp3,ac3,eac3`. Its channel limits for AAC and the other codecs are
+written for the `http` protocol while the stream is `hls`, so the server never applies them, and
+a DTS 5.1 film arrives as AAC 5.1 at 774 kbit/s. This patch lets you choose the order, for
+example AC3 (Dolby Digital) first, which a receiver on an optical (S/PDIF) link can play.
+
+The patch is enabled by default, but **the list is off until it is switched on in the editor**
+(or with the option `activeByDefault`): until then every request leaves the app unchanged. The
+settings row and the launcher entry below are added even while the list is off.
+
+### The editor
+
+- In Plex: Settings, Video & Audio, the row **Audio codecs** (Аудиокодеки on a device set to
+  Russian) right below Passthrough. Only for bundles whose module numbers the patch knows (Plex
+  2026.24.1). If the row breaks Plex settings after the first 30 seconds, the startup guard does
+  not notice; switch it off in the editor from the home screen entry.
+- From the home screen: **Plex audio codecs**. It shows Plex's banner, so only the name tells
+  them apart.
+- Over adb: `adb shell am start -a android.intent.action.VIEW -d plexseek-audio://codecs`.
+
+It has a switch for the whole list, one row per codec (switch it on or off, move it up or down),
+a status line with what Plex offered and what was sent last time, and buttons for "Allow codecs
+Plex does not offer", "Show entry in Plex settings" and "Reset to defaults". Changes are saved at
+once and apply from the next playback. The list cannot be left without a codec the server can
+encode to (AC3, EAC3, AAC, MP3, Opus, Vorbis, FLAC).
+
+### What changes in the request
+
+Only URLs with an `X-Plex-Client-Profile-Extra` parameter: the decision request and the playback
+request (`start.m3u8`, `start.mkv`, `start.mpd`), which carry the same profile.
+
+| | Plex | With the list on |
+|---|---|---|
+| Audio codecs of the transcode target | Plex's list for the device | The codecs switched on, in your order, that Plex offered. A codec Plex did not offer is never added, unless "Allow codecs Plex does not offer" is on. |
+| Codec the server converts to | the server's choice | The first codec of the list the server can encode to. Every other encodable codec gets an `add-limitation` with `audio.channels` 0 and `onlyTranscodes=true`: the server may still copy it, but never converts to it. |
+| Codecs switched off | | Also removed from Plex's `add-transcode-target-codec` directives. |
+
+Everything else stays as Plex sends it: its own limitations, the music and photo profiles, and
+the other parameters, `directPlay`, `directStream` and `directStreamAudio` included. Applying the
+list twice gives the same URL, and a URL the patch cannot parse is sent unchanged.
+
+Checked with decision requests against Plex Media Server 1.43.3, with the requests Plex
+2026.24.1 sent on 2026-12-20, and the default list (AC3 first):
+
+| Source audio | Plex | With the list on |
+|---|---|---|
+| DTS 5.1 | AAC, 6 channels, 774 kbit/s | AC3, 6 channels, 640 kbit/s |
+| TrueHD 5.1 | AAC, 6 channels, 774 kbit/s | AC3, 6 channels, 640 kbit/s |
+| FLAC 7.1 | EAC3, 8 channels, 1032 kbit/s | AC3, 6 channels, 640 kbit/s |
+| PCM 5.1, Plex allows audio copy | copied | copied |
+| DTS 5.1, Plex allows audio copy and offers DTS | copied | copied |
+
+Other lists, DTS 5.1: EAC3 first gives EAC3, 6 channels, 774 kbit/s; AAC first gives what Plex
+gets; AC3 alone gives AC3 even where Plex would copy DTS, as DTS is then off. With DTS first and
+"Allow codecs Plex does not offer", the server copies DTS when Plex allows audio copy and converts
+to AC3 otherwise.
+
+What to know when choosing the order:
+
+- AC3 carries at most 6 channels: 7.1 is mixed down to 5.1.
+- EAC3 turns stereo into 5.1, at 774 kbit/s. It does not pass through an optical link.
+- MP3 is stereo only. AAC, Opus, Vorbis and FLAC reach a stereo PCM output as stereo.
+- PCM, DTS (`dca`) and TrueHD cannot be encoded to. Switching them only matters when Plex asks
+  for audio copy (`directStreamAudio=1`).
+- Direct play is never affected.
+
+### Options
+
+| Option | Default | What it does |
+|--------|---------|--------------|
+| `activeByDefault` | off | Use the list from the first start, without opening the editor. |
+| `defaultOrder` | `ac3,eac3,aac,mp3,pcm,dca,truehd,flac,opus,vorbis` | The list the editor starts with, most preferred first. A leading `-` turns a codec off; codecs left out are appended, switched on. |
+| `settingsRow` | on | The **Audio codecs** row in Plex's audio settings. |
+| `launcherEntry` | on | The **Plex audio codecs** entry on the home screen. |
+
+### Where it hooks
+
+- The decision request: `NetworkingModule.sendRequest`, the `NitroRequest` constructor and
+  `HybridNitroCronet.newUrlRequestBuilder`, the entry points "Disable telemetry" uses. Each patch
+  adds its own call, so this one works with telemetry blocking on or off.
+- The playback request: media3's `OkHttpDataSource.open` (server items) and
+  `DefaultHttpDataSource.open` (provider items), right where they turn the request URI into a
+  string.
+- `MainApplication.onCreate`: gives the extension the app context for its settings.
+- The settings row is a small JavaScript file, `assets/plexseek-audio-codecs.js`, which the
+  extension runs right after Plex's bundle (in the `JSBundleLoader` asset loader). It needs the
+  Metro module numbers of the bundle, which change with every Plex build, so the patch keeps them
+  by the source hash in the Hermes header. For another bundle (2026.23.1 included) it leaves the
+  row out with a warning; the list itself still works. If Plex stops within 30 seconds of loading
+  the script on two starts in a row, the script is no longer loaded; "Show entry in Plex
+  settings" in the editor turns it back on.
+
 ## Build
 
-Needs JDK 21. The Android SDK is not needed: the extension uses only `java.*` and is turned into
-dex with D8 by the `dexExtension` task.
+Needs JDK 21. The Android SDK is not needed: the extension is compiled against the Android API
+stubs of `com.google.android:android:4.1.1.4` from Maven Central, which are only on the compile
+classpath and never put into the app, and turned into dex with D8 by the `dexExtension` task.
 
 ```bash
 ./gradlew buildAndroid
@@ -184,6 +280,16 @@ Without a JDK, in a container:
 
 ```bash
 docker run --rm -v "$PWD":/work -w /work eclipse-temurin:21-jdk ./gradlew --no-daemon buildAndroid
+```
+
+`buildAndroid` and `check` also run `testExtension`: the tests of the audio codec rewrite on the
+JVM (`extension/test`), and `node --check` of the settings script when node is installed. The
+rewrite is a port of the reference model `extension/test/ref/audio_codec_ref.py`; to compare the
+two byte for byte over all codec orders:
+
+```bash
+python3 extension/test/ref/compare.py cases extension/test/resources /tmp/cases.tsv
+./gradlew testExtension -PrefCases=/tmp/cases.tsv
 ```
 
 ## Use
@@ -214,13 +320,17 @@ No obfuscated names are used.
 - Transfer size: the literal 8192 in the JNI binding classes (their names are kept for native
   registration) and in the method that calls `requiredSize()`.
 - Native table: by its content (twelve `size_t` values), so no offset is tied to a build or ABI.
+- Audio codec request URLs: the two media3 data sources by their messages (`Malformed URL`,
+  `Unexpected error while disconnecting`) and their single `Uri.toString()` call; React Native,
+  nitrofetch and the application class by their kept names.
 
 The patch fails with a clear message instead of guessing when a shape no longer matches.
 
 ## Layout
 
-- `patches/` - the patch (Kotlin).
-- `extension/` - Java code added to the app: the memory budget and the telemetry blocker.
+- `patches/` - the patches (Kotlin), and the settings script of the audio codec patch.
+- `extension/` - Java code added to the app: the memory budget, the telemetry blocker, the audio
+  codec rewrite and its editor.
 
 ## License
 
