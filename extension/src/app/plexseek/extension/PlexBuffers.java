@@ -178,10 +178,14 @@ public final class PlexBuffers {
     }
 
     /**
-     * Back buffer duration in microseconds.
+     * Longest back buffer in microseconds. Called only when the back buffer option is above 0.
      *
      * The back buffer counts against the same byte budget as the forward buffer, so it is limited
-     * to a share of that budget at the current bitrate.
+     * to a share of that budget at the bitrate the load control knows. ExoPlayer asks once, when the
+     * player is built, so that is the film's average bitrate (10 Mbit/s while it is still unknown)
+     * and the budget of that moment. It is only the upper limit: while playing, the sample queues
+     * keep no more bytes behind the playback position than they hold ahead of it (see
+     * {@link #backBufferDiscardUs}).
      */
     public static long backBufferUs(long targetBufferBytes, int bitrateKbps) {
         try {
@@ -193,6 +197,187 @@ public final class PlexBuffers {
         } catch (Throwable t) {
             return 0;
         }
+    }
+
+    // ---- Back buffer limited by bytes. ----
+    //
+    // ExoPlayer drops played samples by time only: every playback tick it calls
+    // discardBuffer(position - backBuffer, toKeyframe) and each sample queue keeps the samples from
+    // the keyframe at or before that time. The patch brackets that one call with
+    // beginBackBufferDiscard/endBackBufferDiscard, and SampleQueue.discardTo, while it holds the
+    // queue's lock, asks backBufferDiscardUs how far to discard. The answer keeps no more bytes
+    // behind the position than the queue holds ahead of it, and no more seconds, but never trims a
+    // queue below BACK_BUFFER_FLOOR_BYTES behind. The sizes come from the queue's own sample table,
+    // so nothing is counted on the loading thread.
+
+    private static final int BUFFER_FLAG_KEY_FRAME = 1;
+    /** Returned by byteLimitedDiscardUs when no keyframe is recent enough: keep nothing behind. */
+    static final long KEEP_NOTHING = Long.MIN_VALUE;
+
+    /**
+     * Bytes behind the position a queue may always keep. A subtitle queue holds a few KiB for a
+     * whole film and often nothing ahead during a pause in the dialogue; without this floor a rewind
+     * would find its cues gone. Each queue adds at most this much to the allocated bytes.
+     */
+    static final long BACK_BUFFER_FLOOR_BYTES = 2L * 1024L * 1024L;
+
+    private static final int STATE_BACK_BUFFER_US = 0;
+    private static final int STATE_DROP_KEYFRAME = 1;
+    private static final int STATE_DISCARD_US = 2;
+
+    // Per playback thread, so two players never mix their state. Allocated once per thread.
+    private static final ThreadLocal<long[]> DISCARD_STATE = new ThreadLocal<long[]>() {
+        @Override
+        protected long[] initialValue() {
+            return new long[3];
+        }
+    };
+
+    /**
+     * ExoPlayer is about to call discardBuffer(discardUs, ...) with this back buffer, in
+     * microseconds. Only discards to exactly discardUs on this thread follow the rule, so a bracket
+     * whose end was skipped by an exception affects no other discard; the next begin replaces it.
+     */
+    public static void beginBackBufferDiscard(long discardUs, long backBufferUs) {
+        try {
+            long[] state = DISCARD_STATE.get();
+            state[STATE_BACK_BUFFER_US] = backBufferUs;
+            state[STATE_DISCARD_US] = discardUs;
+            state[STATE_DROP_KEYFRAME] = 0;
+        } catch (Throwable ignored) {
+            // The queues then discard as ExoPlayer asked.
+        }
+    }
+
+    /** The discard of the playback tick is over. */
+    public static void endBackBufferDiscard() {
+        try {
+            DISCARD_STATE.get()[STATE_BACK_BUFFER_US] = 0;
+        } catch (Throwable ignored) {
+            // Nothing to do.
+        }
+    }
+
+    /**
+     * The time SampleQueue.discardTo discards to instead of timeUs. Called with the queue's lock
+     * held, on the playback thread, with the queue's sample table (a ring of capacity entries,
+     * length of them used from index first).
+     *
+     * Outside the bracketed discard, and for any time other than the bracketed one, it returns
+     * timeUs. A media period that shifts time (media3's TimeOffsetMediaPeriod, made only for a
+     * non-zero offset) therefore keeps the time-only back buffer. Inside the bracket, the position is
+     * timeUs plus the back buffer of the call.
+     * When a keyframe allows it, the result is the time of the oldest keyframe from which the
+     * samples behind the position are no more bytes than those after it, never below timeUs.
+     * Otherwise it is the position, and backBufferToKeyframe makes the queue drop the keyframe
+     * alignment, so nothing played stays. Any failure also keeps nothing behind.
+     */
+    public static long backBufferDiscardUs(long timeUs, long[] timesUs, long[] offsets, int[] sizes,
+            int[] flags, int capacity, int first, int length) {
+        long[] state;
+        try {
+            state = DISCARD_STATE.get();
+            state[STATE_DROP_KEYFRAME] = 0;
+        } catch (Throwable t) {
+            return timeUs;
+        }
+        long backBufferUs = state[STATE_BACK_BUFFER_US];
+        if (backBufferUs <= 0 || timeUs != state[STATE_DISCARD_US]) return timeUs;
+        long positionUs = timeUs + backBufferUs;
+        try {
+            long result = byteLimitedDiscardUs(timeUs, positionUs, timesUs, offsets, sizes, flags, capacity,
+                    first, length);
+            if (result != KEEP_NOTHING) return result;
+        } catch (Throwable ignored) {
+            // Keep nothing behind, as Plex does.
+        }
+        state[STATE_DROP_KEYFRAME] = 1;
+        return positionUs;
+    }
+
+    /** The toKeyframe argument the queue goes on with, after backBufferDiscardUs. */
+    public static boolean backBufferToKeyframe(boolean toKeyframe) {
+        try {
+            return toKeyframe && DISCARD_STATE.get()[STATE_DROP_KEYFRAME] == 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * The rule itself, without state. Samples behind are those up to the first one, in queue
+     * order, after positionUs; their bytes are the span of the queue's byte offsets.
+     *
+     * A queue with at most BACK_BUFFER_FLOOR_BYTES behind is left alone. Otherwise what stays behind
+     * may be as many bytes as ahead (or the floor, if that is more), and no longer than the queue
+     * reaches ahead of the position. The time limit matters when the link is slower than the media:
+     * a busy scene just played can then hold more seconds than are left ahead in fewer bytes.
+     *
+     * @return timeUs when it already keeps little enough, the time of the oldest keyframe that
+     *     does (at least timeUs), or KEEP_NOTHING.
+     */
+    static long byteLimitedDiscardUs(long timeUs, long positionUs, long[] timesUs, long[] offsets, int[] sizes,
+            int[] flags, int capacity, int first, int length) {
+        if (length <= 0 || capacity <= 0) return timeUs;
+
+        // The first sample after the position. Queue order is decode order, whose timestamps only
+        // step back by a few frames, so a binary search lands on the boundary within them.
+        int low = 0;
+        int high = length;
+        while (low < high) {
+            int middle = (low + high) >>> 1;
+            if (timesUs[ring(first, middle, capacity)] <= positionUs) low = middle + 1;
+            else high = middle;
+        }
+        int boundary = low;
+        if (boundary == 0) return timeUs;
+
+        int last = ring(first, length - 1, capacity);
+        long end = offsets[last] + sizes[last];
+        long boundaryOffset = boundary < length ? offsets[ring(first, boundary, capacity)] : end;
+        long ahead = end - boundaryOffset;
+        long behind = boundaryOffset - offsets[ring(first, 0, capacity)];
+        if (behind <= BACK_BUFFER_FLOOR_BYTES) return timeUs;
+
+        long allowedBytes = Math.max(ahead, BACK_BUFFER_FLOOR_BYTES);
+        long oldestAllowedUs = positionUs - Math.max(0, timesUs[last] - positionUs);
+        boolean tooManyBytes = behind > allowedBytes;
+        boolean tooLong = timesUs[ring(first, 0, capacity)] < oldestAllowedUs;
+        if (!tooManyBytes && !tooLong) return timeUs;
+
+        // The oldest sample that may stay.
+        int from = 0;
+        if (tooManyBytes) {
+            long keepFrom = boundaryOffset - allowedBytes;
+            low = 0;
+            high = boundary;
+            while (low < high) {
+                int middle = (low + high) >>> 1;
+                if (offsets[ring(first, middle, capacity)] < keepFrom) low = middle + 1;
+                else high = middle;
+            }
+            from = low;
+        }
+        if (tooLong) {
+            low = from;
+            high = boundary;
+            while (low < high) {
+                int middle = (low + high) >>> 1;
+                if (timesUs[ring(first, middle, capacity)] < oldestAllowedUs) low = middle + 1;
+                else high = middle;
+            }
+            from = low;
+        }
+        for (int i = from; i < boundary; i++) {
+            int index = ring(first, i, capacity);
+            if ((flags[index] & BUFFER_FLAG_KEY_FRAME) != 0) return Math.max(timeUs, timesUs[index]);
+        }
+        return KEEP_NOTHING;
+    }
+
+    private static int ring(int first, int i, int capacity) {
+        int index = first + i;
+        return index >= capacity ? index - capacity : index;
     }
 
     // ---- Memory. ----

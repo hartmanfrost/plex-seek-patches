@@ -35,7 +35,7 @@ network -> DataSource -> [8 KiB transfer buffer] -> native CacheSource ring -> F
 | Part of the cache kept behind the position | 30 % | 40 % | `demuxCacheBackPercent` |
 | Cache tier chosen from | memory class | free memory | `ramReserveMb`, `ramSharePercent` |
 | Sample queue budget | 120 s, <= 140 MiB, <= 20 % of memory class | 180 s, <= 384 MiB, <= half the free heap, <= free memory budget | `targetSeconds`, `maxSampleBufferMb` |
-| Back buffer of the sample queues | none | up to 60 s, at most a third of the budget | `backBufferSeconds` |
+| Back buffer of the sample queues | none | 60 s at most, never more bytes than ahead (see below) | `backBufferSeconds` |
 | Network to demuxer transfer size | 8 KiB | 256 KiB | `ioChunkKb` |
 
 ### Memory budget
@@ -53,6 +53,79 @@ budget = (MemAvailable from /proc/meminfo - ramReserveMb) * ramSharePercent
   smaller tier while playing.
 
 The decisions are logged: `adb logcat -s System.out | grep PlexSeek`.
+
+### Back buffer
+
+`backBufferSeconds` (default 60) keeps already played media in the sample queues, so a jump back
+inside it needs no new read. The rule: the back buffer never holds more bytes, or more seconds,
+than the sample queues hold ahead of the playback position; when it would, its oldest part is
+dropped. 0 leaves Plex's load control exactly as it is (`getBackBufferDurationUs` returns 0 and
+`retainBackBufferFromKeyframe` false, and none of the hooks below is added).
+
+Why the rule:
+
+- ExoPlayer asks for the back buffer once, when the player is built, and then drops played
+  samples by time only. The patch answers with a third of the sample queue budget of that moment at
+  the bitrate the load control knows, at most `backBufferSeconds`. That bitrate is the film's
+  average, or 10 Mbit/s if the player is built before it is known, which allows a back buffer 3.5
+  times longer than at 35 Mbit/s. In a busy scene the same seconds are many more bytes, and
+  the back buffer counts against the same byte target as the media ahead. A target that Plex
+  halves after a memory warning leaves even less room.
+- Plex's load control stops loading at the target and starts again only when the allocated bytes
+  fall to about 0.75 of it. If the played bytes alone stay above that point, loading stays off
+  while the media ahead is used up. media3 drops the back buffer only with less than 500 ms
+  buffered, and that duration includes what already sits in the decoders and the audio sink (about
+  0.5 s for 4K), so playback can stop for good, with no error and no log line. The 60 s back buffer
+  of earlier releases allowed that.
+- **Not verified on a device**: whether this is what stopped the two playbacks seen on a Google
+  TV Streamer. Plex's own log of the load control never reaches logcat (see "Player log to
+  logcat"), and the simulation below does not reproduce those two stalls from their measured
+  bitrates. Its freezes of the old release also depend on the assumed decoder depth (more than
+  500 ms).
+- With the rule, the allocated bytes are at most twice the bytes ahead (plus 2 MiB and a 64 KiB
+  segment per queue, see the floor below). While the load control refuses, more than about 0.375
+  of the target is therefore queued ahead, and loading starts again with at least that much left:
+  61 MiB with a 164 MiB target, 15 s at 35 Mbit/s, 4 s at 128 Mbit/s. Without a back buffer it
+  starts with 0.75 of the target ahead. At a steady bitrate the rule never bites: at 35 Mbit/s with
+  a 164 MiB target the back buffer stays at its full 12.7 s, at 64 Mbit/s at its full 6.9 s.
+
+How: the patch brackets ExoPlayer's per-tick `discardBuffer(position - backBuffer, toKeyframe)`
+in `doSomeWork`, and makes `SampleQueue.discardTo` ask the extension how far to discard while it
+holds the queue's lock. The extension reads the queue's own table (times, byte offsets, sizes,
+keyframe flags) and returns the time of the oldest keyframe from which the samples behind the
+position are no more bytes, and no more seconds, than those after it. When no keyframe is recent
+enough, the queue keeps nothing behind, without the keyframe alignment. The rule holds per queue
+(video, audio, a disabled track), so it holds for their sum. Nothing is counted on the loading
+thread; per tick it is a few binary searches and at most one GOP of samples per queue.
+
+- **Floor**: a queue with at most 2 MiB behind the position is never trimmed. Subtitle queues
+  hold a few KiB for a whole film and often nothing ahead during a pause in the dialogue; without
+  the floor a rewind would find their cues gone.
+- **Only that one discard**: the rule applies only to a discard to exactly the time the bracket
+  announced, on the same thread. Discards after a seek and in the escape below are left as media3
+  does them, and if an exception ever skipped the end of the bracket, no other discard is affected
+  and the next tick replaces it. A period whose time is shifted (media3 wraps one only for a non-zero
+  offset) keeps the time-only back buffer.
+
+As a last resort, the patch also raises that 500 ms in ExoPlayer's continue-loading check to 8 s,
+so the back buffer is dropped before the decoders run dry. Below 8 s buffered, loading therefore
+starts again where it would without a back buffer. With 8 s or more buffered nothing changes.
+
+The cost: the back buffer takes part of the byte target from the media ahead, so on a link slower
+than the film's busiest scenes less is gathered in the quiet ones to carry playback through them.
+In the simulation, with a link of 11 MB/s and a 4K film of 60 to 95 Mbit/s, the least forward buffer
+was 1.9 s against Plex's 8.3 s (no stall in either). With a 128 Mbit/s minute on an 8 MB/s link both
+stall, 11 times against Plex's 10. An escape of 4 s made this worse (more stalls than Plex at 11 to
+14 MB/s); 10 s and more emptied the back buffer at a steady 60 Mbit/s. Set `backBufferSeconds` to 0
+on a link slower than the films it plays.
+
+The rule is checked on the JVM by `BackBufferSimulationTest`: a tick-by-tick model of loading,
+playback and discarding with the load control's and ExoPlayer's rules, over the bitrate profiles of
+the stalls, a 128 Mbit/s scene, a 10 s GOP, a busy scene followed by a quiet one, a halved target
+and a 4K film, on a link of 25 MB/s and on links of 8 to 14 MB/s. Each run is compared with Plex's
+own behaviour on the same profile and link: no stall where Plex has none, at most a tenth more
+where Plex stalls too, and a least forward buffer of at least 0.4 of Plex's (0.2 on the slow links).
+The release that stalled freezes in five of the profiles at 25 MB/s.
 
 ### What only the new player gets
 
@@ -265,6 +338,38 @@ What to know when choosing the order:
   the script on two starts in a row, the script is no longer loaded; "Show entry in Plex
   settings" in the editor turns it back on.
 
+## Patch: Player log to logcat
+
+A diagnostic patch, **off by default**: it is applied only when it is selected, in Morphe
+Manager or with `-e "Player log to logcat"` on the command line. It has no options.
+
+Plex's Kotlin code, the players included, logs through `LogKt.logDebug`, `logInfo`, `logWarn` and
+`logError`, and each of them ends in the native `NativeLog.write(level, message)`. None of it
+reaches logcat, so lines such as `[LoadControl] New bitrate: ...`, `[LoadControl] Target buffer
+size reached ...` or `[DemuxCache] Memory pressure ...` never show up there. The patch calls the
+extension with the same level and message right before each `NativeLog.write` call (four in Plex
+2026.24.1, one per level, and nothing else calls it), and the extension writes the line to logcat:
+
+```bash
+adb logcat -s PlexLog
+```
+
+- Levels map to logcat priorities: debug D, info I, warning W, error E (with the stack trace Plex
+  appends, one logcat line per line).
+- The value of every key ending in `token`, and of `Authorization`, case ignored, is replaced
+  with `***` before the line leaves the app: `X-Plex-Token=...` in URLs (also URL-encoded once or
+  more, `%3D`, `%253D`), `X-Plex-Token: ...` headers, `Authorization: Bearer ...` (the scheme
+  stays), `"authToken":"..."` in JSON, `(X-Plex-Token, ...)` Kotlin pairs. Other parts of URLs,
+  such as server addresses, are kept. The masking is by pattern, not a guarantee: check a capture
+  before sharing it.
+- A line repeated back to back (the load control logs one on every call) is written once, then
+  as `(repeated N more times) ...` at most every 10 s and when another line comes.
+- Lines longer than 1000 characters are split, as logcat cuts long entries.
+- The hook never throws, and Plex's own logging is unchanged.
+
+It logs a lot: leave it off for normal use. Plex's JavaScript and native code log through other
+paths, which this patch does not cover.
+
 ## Build
 
 Needs JDK 21. The Android SDK is not needed: the extension is compiled against the Android API
@@ -316,6 +421,16 @@ No obfuscated names are used.
 
 - Load controls: by the log line `[LoadControl] Target buffer size reached with less than
   500ms of buffered media.`; the other methods and the fields by shape in that class.
+- ExoPlayer's continue-loading check (only with a back buffer): the one method that calls the
+  load controls' `shouldContinueLoading` through their interface twice, with the long 500000 once
+  in between. The stuck-player detector's own 500 ms elsewhere is left as it is.
+- ExoPlayer's per-tick discard (only with a back buffer): the field its constructor stores
+  `getBackBufferDurationUs` in, read in the method that opens the trace section `doSomeWork`,
+  subtracted and passed to a `(long, boolean)` call; exactly one such site.
+- `SampleQueue.discardTo` (only with a back buffer): the one `(long, boolean, boolean)` method that
+  takes a lock and calls a `(long, int, int, boolean) -> int` and an `(int) -> long` method of its
+  own class (`findSampleBefore`, `discardSamples`). The sample table fields come from those two;
+  the hook goes inside the range whose catch-all handler releases the lock.
 - Cache tier: the `int` field store before the log line `[DemuxCache] Tier `.
 - Transfer size: the literal 8192 in the JNI binding classes (their names are kept for native
   registration) and in the method that calls `requiredSize()`.
@@ -323,14 +438,16 @@ No obfuscated names are used.
 - Audio codec request URLs: the two media3 data sources by their messages (`Malformed URL`,
   `Unexpected error while disconnecting`) and their single `Uri.toString()` call; React Native,
   nitrofetch and the application class by their kept names.
+- Plex's Java log: every call of `NativeLog.write(int, String)`, a kept name; the patch fails
+  unless `LogKt.logDebug`, `logInfo`, `logWarn` and `logError` each make one.
 
 The patch fails with a clear message instead of guessing when a shape no longer matches.
 
 ## Layout
 
 - `patches/` - the patches (Kotlin), and the settings script of the audio codec patch.
-- `extension/` - Java code added to the app: the memory budget, the telemetry blocker, the audio
-  codec rewrite and its editor.
+- `extension/` - Java code added to the app: the memory budget and the back buffer rule, the
+  telemetry blocker, the audio codec rewrite and its editor, and the log mirror.
 
 ## License
 

@@ -4,6 +4,7 @@ import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.PatchException
+import app.morphe.patcher.patch.classDefByOrNull
 import app.morphe.patcher.patch.intSliderOption
 import app.morphe.patcher.patch.listApkEntries
 import app.morphe.patcher.patch.patch
@@ -16,6 +17,7 @@ import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod.Companion.toMuta
 import app.morphe.patcher.util.returnEarly
 import app.plexseek.patches.shared.Constants.COMPATIBILITY_PLEX
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
@@ -27,6 +29,7 @@ import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import java.util.logging.Logger
 
 private const val EXTENSION_CLASS = "Lapp/plexseek/extension/PlexBuffers;"
@@ -34,6 +37,10 @@ private const val EXTENSION_CLASS = "Lapp/plexseek/extension/PlexBuffers;"
 // Values Plex hardcodes in LoadControl.shouldStartPlayback() (2026.23.1 and 2026.24.1).
 private const val STOCK_START_BUFFER_MS = 2500L
 private const val STOCK_REBUFFER_MS = 5000L
+
+// With a back buffer, ExoPlayer drops it when the load control refuses to load with less than this
+// buffered, instead of media3's 500 ms (see raiseBackBufferEscape).
+private const val BACK_BUFFER_ESCAPE_US = 8_000_000L
 
 private const val NATIVE_LIBRARY_NAME = "/libPlexVideoNext.so"
 
@@ -113,9 +120,11 @@ val fasterSeekBufferingPatch = patch(
         default = 60,
         step = 10,
         title = "Back buffer (seconds)",
-        description = "Longest stretch of already played media kept decoded-ready, so a jump back inside it " +
-            "is instant. It never takes more than a third of the player's buffer, so it is shorter on " +
-            "high bitrates. Plex keeps none. 0 leaves Plex's behaviour."
+        description = "Longest stretch of already played media kept in the player's buffer, so a jump back " +
+            "inside it needs no new read: at most this long and a third of the buffer at the film's average " +
+            "bitrate. It never holds more bytes, or more seconds, than the buffer holds ahead of the playback " +
+            "position; when it would, its oldest part is dropped. It takes room from the media ahead: on a " +
+            "link slower than the films use 0. Plex keeps none, 0 leaves Plex's behaviour."
     )
 
     val targetSeconds by intSliderOption(
@@ -185,11 +194,17 @@ val fasterSeekBufferingPatch = patch(
         setExtensionOption("optTargetSeconds", targetSeconds!!)
         setExtensionOption("optBackBufferMaxMs", backBufferSeconds!! * 1000)
 
+        // LoadControl.shouldContinueLoading(Parameters) and getBackBufferDurationUs(PlayerId) as
+        // ExoPlayer calls them: on the interface.
+        val shouldContinueLoadingCalls = mutableSetOf<MethodReference>()
+        val getBackBufferDurationUsCalls = mutableSetOf<MethodReference>()
+
         // The load controls of the legacy and the "next" player.
         PlexLoadControlShouldContinueLoadingFingerprint.matchAll().forEach { match ->
             val loadControl = match.classDef
             val shouldContinueLoading = match.originalMethod
             val parametersType = shouldContinueLoading.parameterTypes.single().toString()
+            shouldContinueLoadingCalls += loadControl.implementedInterfaceMethod(shouldContinueLoading)
 
             // shouldStartPlayback(Parameters) is the only other boolean method taking Parameters.
             val shouldStartPlayback = loadControl.methods.singleOrNull {
@@ -208,7 +223,21 @@ val fasterSeekBufferingPatch = patch(
             }
 
             val fields = loadControl.hookTargetBufferBytes()
-            if (backBufferSeconds!! > 0) loadControl.enableBackBuffer(fields)
+            if (backBufferSeconds!! > 0) getBackBufferDurationUsCalls += loadControl.enableBackBuffer(fields)
+        }
+
+        if (backBufferSeconds!! > 0) {
+            val shouldContinueLoading = shouldContinueLoadingCalls.singleOrNull() ?: throw PatchException(
+                "The load controls implement shouldContinueLoading on different interfaces: " +
+                    shouldContinueLoadingCalls.joinToString { "${it.definingClass}->${it.name}" }
+            )
+            val player = raiseBackBufferEscape(shouldContinueLoading)
+
+            val getBackBufferDurationUs = getBackBufferDurationUsCalls.singleOrNull() ?: throw PatchException(
+                "The load controls implement getBackBufferDurationUs on different interfaces: " +
+                    getBackBufferDurationUsCalls.joinToString { "${it.definingClass}->${it.name}" }
+            )
+            limitBackBufferByBytes(player, getBackBufferDurationUs)
         }
 
         // The tier of the native demuxer cache, chosen when a media source is created.
@@ -394,8 +423,10 @@ private fun MutableClass.hookTargetBufferBytes(): LoadControlFields {
 /**
  * Makes `getBackBufferDurationUs()` return a bitrate aware duration instead of 0, and
  * `retainBackBufferFromKeyframe()` return true so a seek into the back buffer can decode.
+ *
+ * @return getBackBufferDurationUs as ExoPlayer calls it, on the LoadControl interface.
  */
-private fun MutableClass.enableBackBuffer(fields: LoadControlFields) {
+private fun MutableClass.enableBackBuffer(fields: LoadControlFields): MethodReference {
     // getBackBufferDurationUs(PlayerId) and retainBackBufferFromKeyframe(PlayerId): Plex keeps no
     // back buffer, so they are the only one-parameter methods that just return 0L and false.
     val getBackBufferDurationUs = methods.singleOrNull { it.returnsConstant("J", 0) }
@@ -404,6 +435,7 @@ private fun MutableClass.enableBackBuffer(fields: LoadControlFields) {
     val retainBackBufferFromKeyframe = methods.singleOrNull {
         it.returnsConstant("Z", 0) && it.parameterTypes.single().toString() == playerIdType
     } ?: throw PatchException("$type: retainBackBufferFromKeyframe (a method returning false) not found")
+    val interfaceMethod = implementedInterfaceMethod(getBackBufferDurationUs)
 
     // The new bodies use registers of their own below the parameters, and the methods are rebuilt
     // with exactly that many. Plex 2026.23.1 compiled the stock getters with two spare registers,
@@ -428,6 +460,64 @@ private fun MutableClass.enableBackBuffer(fields: LoadControlFields) {
             return v0
         """
     )
+    return interfaceMethod
+}
+
+/**
+ * The method of an interface this class implements directly that [method] implements, as a reference
+ * the way callers through the interface name it.
+ */
+private fun ClassDef.implementedInterfaceMethod(method: Method): MethodReference {
+    val parameters = method.parameterTypes.map(CharSequence::toString)
+    val declaring = interfaces.filter { type ->
+        classDefByOrNull(type)?.methods?.any {
+            it.name == method.name && it.returnType == method.returnType &&
+                it.parameterTypes.map(CharSequence::toString) == parameters
+        } == true
+    }
+    val type = declaring.singleOrNull()
+        ?: throw PatchException("${this.type}: the interface declaring ${method.name} not found (candidates: $declaring)")
+    return ImmutableMethodReference(type, method.name, parameters, method.returnType)
+}
+
+/**
+ * Lets ExoPlayer drop the back buffer when the load control refuses to load with less than
+ * [BACK_BUFFER_ESCAPE_US] buffered, instead of media3's 500 ms. The last resort behind
+ * [limitBackBufferByBytes], which keeps the forward buffer from running dry in the first place.
+ *
+ * The back buffer counts against the load control's byte target, and Plex's load control, once the
+ * target is reached, refuses to load until the allocated bytes fall to about 0.75 of it. Only
+ * ExoPlayerImplInternal can free the retained samples, and it does so only below 500 ms buffered. The
+ * buffered duration includes what already sits in the decoders and the audio sink (about 0.5 s for a
+ * 4K film), so with a large back buffer playback can stop for good with the forward buffer empty, no
+ * error and no log line. 8 s is far above any decoder and audio sink depth.
+ *
+ * 8 s rather than less because the back buffer also delays the restart of loading: with it the
+ * allocated bytes can be up to twice those ahead, so loading may restart with 0.375 of the target
+ * ahead instead of Plex's 0.75. On a link slower than the film's busiest scenes that cushion is what
+ * carries playback through them. Below 8 s buffered a refused load drops the back buffer, so loading
+ * restarts where Plex's would. In the simulation (BackBufferSimulationTest) 4 s rebuffered more often
+ * than Plex on links of 11 to 14 MB/s; 10 s and more emptied the back buffer at a steady 60 Mbit/s,
+ * where 8 s keeps 6.9 s of it. With 8 s or more buffered nothing changes.
+ */
+private fun raiseBackBufferEscape(shouldContinueLoading: MethodReference): String {
+    val matches = backBufferEscapeFingerprint(shouldContinueLoading).matchAllOrNull().orEmpty()
+    val match = matches.singleOrNull() ?: throw PatchException(
+        "Expected one method that asks ${shouldContinueLoading.definingClass}->${shouldContinueLoading.name} " +
+            "twice around the literal $STOCK_BACK_BUFFER_ESCAPE_US, found ${matches.size}" +
+            matches.joinToString(prefix = ": ") { "${it.originalMethod.definingClass}->${it.originalMethod.name}" }
+    )
+
+    val method = match.method
+    val index = match.instructionMatches[1].index
+    val register = (method.implementation!!.instructions.elementAt(index) as OneRegisterInstruction).registerA
+    // The value fits in 32 bits, so the method keeps its layout: only the literal differs.
+    method.replaceInstruction(index, "const-wide/32 v$register, $BACK_BUFFER_ESCAPE_US")
+    logger.info(
+        "${method.definingClass}->${method.name}: back buffer dropped below ${BACK_BUFFER_ESCAPE_US / 1000} ms " +
+            "buffered instead of ${STOCK_BACK_BUFFER_ESCAPE_US / 1000} ms"
+    )
+    return method.definingClass
 }
 
 /**

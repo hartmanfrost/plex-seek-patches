@@ -27,7 +27,8 @@ import java.util.Map;
  * the new player, TV with the previous player, phone) and golden.tsv, the reference model's
  * output for them (extension/test/ref/compare.py golden). With --ref-cases, the port is also
  * compared byte for byte with the model over the cases compare.py wrote. AudioCodecsGlueTest
- * covers the hook in AudioCodecs around the rewrite.
+ * covers the hook in AudioCodecs around the rewrite, PlexLogTest the token masking of PlexLog,
+ * BackBufferSimulationTest the byte limit of the back buffer.
  */
 public final class AudioCodecRewriterTest {
     private static final Charset UTF_8 = Charset.forName("UTF-8");
@@ -63,6 +64,8 @@ public final class AudioCodecRewriterTest {
         testResultRecord();
         testConfig();
         AudioCodecsGlueTest.run();
+        PlexLogTest.run();
+        BackBufferSimulationTest.run();
 
         for (int i = 1; i < args.length; i++) {
             if (args[i].equals("--ref-cases") && i + 1 < args.length) compareWithReference(new File(args[++i]));

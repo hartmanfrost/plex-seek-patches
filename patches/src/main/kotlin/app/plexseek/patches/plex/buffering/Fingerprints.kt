@@ -4,6 +4,11 @@ import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.literal
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.string
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.Instruction
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 
 /**
  * `LoadControl.shouldContinueLoading(Parameters)` of Plex's own load controls.
@@ -21,6 +26,68 @@ internal object PlexLoadControlShouldContinueLoadingFingerprint : Fingerprint(
         string("[LoadControl] Target buffer size reached with less than 500ms of buffered media.")
     )
 )
+
+/**
+ * media3's `PLAYBACK_BUFFER_EMPTY_THRESHOLD_US`: below this much buffered media,
+ * ExoPlayerImplInternal drops the back buffer when the load control refuses to load.
+ */
+internal const val STOCK_BACK_BUFFER_ESCAPE_US = 500_000L
+
+private val LONG_LITERAL_OPCODES = listOf(Opcode.CONST_WIDE_16, Opcode.CONST_WIDE_32, Opcode.CONST_WIDE)
+
+private val INTERFACE_CALL_OPCODES = listOf(Opcode.INVOKE_INTERFACE, Opcode.INVOKE_INTERFACE_RANGE)
+
+/**
+ * ExoPlayerImplInternal's continue-loading check (media3 1.x `shouldContinueLoading()`, which R8
+ * inlined into its caller in Plex 2026.24.1):
+ *
+ * ```java
+ * boolean shouldContinueLoading = loadControl.shouldContinueLoading(loadParameters);
+ * MediaPeriodHolder playingPeriodHolder = queue.getPlayingPeriod();
+ * if (!shouldContinueLoading
+ *     && playingPeriodHolder.prepared
+ *     && bufferedDurationUs < PLAYBACK_BUFFER_EMPTY_THRESHOLD_US     // 500_000, a long
+ *     && (backBufferDurationUs > 0 || retainBackBufferFromKeyframe)) {
+ *   playingPeriodHolder.mediaPeriod.discardBuffer(playbackInfo.positionUs, false);
+ *   shouldContinueLoading = loadControl.shouldContinueLoading(loadParameters);
+ * }
+ * ```
+ *
+ * Matched by its shape only: the only method that calls [shouldContinueLoading] (the method of the
+ * LoadControl interface, as ExoPlayer calls it) exactly twice and loads [STOCK_BACK_BUFFER_ESCAPE_US]
+ * as a long exactly once, in between. The literal is the second instruction match.
+ */
+internal fun backBufferEscapeFingerprint(shouldContinueLoading: MethodReference) = Fingerprint(
+    filters = listOf(
+        shouldContinueLoadingCall(shouldContinueLoading),
+        literal(STOCK_BACK_BUFFER_ESCAPE_US, LONG_LITERAL_OPCODES),
+        shouldContinueLoadingCall(shouldContinueLoading),
+    ),
+    custom = { method, _ ->
+        val instructions = method.implementation?.instructions?.toList().orEmpty()
+        instructions.count { it.isCallTo(shouldContinueLoading) } == 2 &&
+            instructions.count { it.isWideLiteral(STOCK_BACK_BUFFER_ESCAPE_US) } == 1
+    }
+)
+
+private fun shouldContinueLoadingCall(reference: MethodReference) = methodCall(
+    definingClass = reference.definingClass,
+    name = reference.name,
+    parameters = reference.parameterTypes.map(CharSequence::toString),
+    returnType = reference.returnType,
+    opcodes = INTERFACE_CALL_OPCODES,
+)
+
+private fun Instruction.isCallTo(reference: MethodReference): Boolean {
+    if (opcode !in INTERFACE_CALL_OPCODES) return false
+    val called = (this as ReferenceInstruction).reference as? MethodReference ?: return false
+    return called.definingClass == reference.definingClass && called.name == reference.name &&
+        called.returnType == reference.returnType &&
+        called.parameterTypes.map(CharSequence::toString) == reference.parameterTypes.map(CharSequence::toString)
+}
+
+private fun Instruction.isWideLiteral(value: Long) =
+    opcode in LONG_LITERAL_OPCODES && (this as WideLiteralInstruction).wideLiteral == value
 
 /**
  * The media source factory of the "next" player, where the tier of the native demuxer cache
